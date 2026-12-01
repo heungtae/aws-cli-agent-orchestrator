@@ -85,12 +85,14 @@ interface IntentDocument {
   objective: string;
   status: string;
   projects: IntentProject[];
+  reviewPolicy?: "gated" | "final-only";
 }
 
 interface SessionRecord {
   status: SessionStatus;
   terminalId: string | null;
   updatedAt: string;
+  reviewBase?: string;
 }
 
 interface PortfolioState {
@@ -166,7 +168,9 @@ interface QuestionPacket {
   project: string;
   intent: string;
   stage: string;
-  status: "pending" | "answered";
+  status: "pending" | "answered" | "deferred";
+  finalReview?: { revision: string; decision?: "approve" | "request changes" };
+  automatedDecision?: { reason: string; answerRevision?: string; priorDeferral?: string };
   questionRevision: string;
   questionCount: number;
   createdAt: string;
@@ -491,6 +495,16 @@ export async function registerDocument(
     const previousTarget = await optionalRead(target);
     const previousState = kind === "intent" ? await optionalRead(paths.stateFile) : null;
 
+    if (kind === "intent" && previousTarget !== null) {
+      const previous = parse(previousTarget) as IntentDocument;
+      const loaded = await loadWorkspace(root);
+      if ((previous.reviewPolicy ?? "gated") !== (document.reviewPolicy ?? "gated") &&
+          Object.entries(loaded.state.sessions).some(([key, session]) =>
+            key.startsWith(`${id}:`) && (session.status !== "pending" || session.terminalId !== null))) {
+        throw new PortfolioError("cannot change the review policy after a child session has started");
+      }
+    }
+
     try {
       await atomicWrite(target, stringify(document));
       if (kind === "intent") {
@@ -587,6 +601,7 @@ export async function portfolioStatus(rootInput: string, provider: HarnessProvid
         rejected: learnings.filter((item) => item.status === "rejected").length,
       },
       questions: {
+        deferred: questions.filter((item) => item.status === "deferred").length,
         pending: questions.filter((item) => item.status === "pending").length,
         answered: questions.filter((item) => item.status === "answered").length,
       },
@@ -847,7 +862,10 @@ export async function submitQuestionPacket(
 
   return withLock(root, async () => {
     const loaded = await loadWorkspace(root);
-    requireIntentProject(loaded, intentId, projectId);
+    const intent = requireIntentProject(loaded, intentId, projectId);
+    if (intent.reviewPolicy === "final-only") {
+      throw new PortfolioError("final-only intents use question decide or question defer");
+    }
     requireSessionStatus(loaded, intentId, projectId, "active");
     const metadataPath = questionMetadataPath(root, id);
     if (await pathExists(metadataPath)) {
@@ -873,13 +891,184 @@ export async function submitQuestionPacket(
   });
 }
 
+export async function recordAutomatedQuestion(
+  rootInput: string,
+  input: {
+    id: string;
+    project: string;
+    intent: string;
+    stage: string;
+    file: string;
+    reason: string;
+    answerFile?: string;
+  },
+): Promise<{ path: string; status: "answered" | "deferred" }> {
+  const { id, project, intent, stage } = input;
+  assertId(id, "question packet id");
+  assertId(stage, "stage");
+  const root = resolve(rootInput);
+  const reason = input.reason.trim();
+  if (!reason) throw new PortfolioError("a decision or deferral requires a reason");
+  const content = await readFile(resolve(input.file), "utf8");
+  const generated = parseQuestionDocument(content);
+  if (generated.answers.some((answer) => answer.trim())) {
+    throw new PortfolioError("the original question document must be unanswered");
+  }
+  const answer = input.answerFile ? await readFile(resolve(input.answerFile), "utf8") : undefined;
+  const decision: NonNullable<QuestionPacket["automatedDecision"]> = {
+    reason,
+    ...(answer === undefined ? {} : { answerRevision: contentRevision(answer) }),
+  };
+  const status = answer === undefined ? "deferred" : "answered";
+  return withLock(root, async () => {
+    const loaded = await loadWorkspace(root);
+    if (requireIntentProject(loaded, intent, project).reviewPolicy !== "final-only") {
+      throw new PortfolioError("automated decisions require an intent with reviewPolicy: final-only");
+    }
+    const path = questionDocumentPath(root, id);
+    const metadata = questionMetadataPath(root, id);
+    const packet: QuestionPacket = {
+      schemaVersion: 1,
+      id, project, intent, stage,
+      questionRevision: contentRevision(generated.skeleton),
+      questionCount: generated.answers.length,
+      createdAt: new Date().toISOString(),
+      status: "pending",
+    };
+    if (answer !== undefined) validatePendingAnswer(packet, answer);
+    if (await pathExists(metadata)) {
+      const previous = await readQuestionPacket(root, id);
+      if (previous.project === project && previous.intent === intent && previous.stage === stage &&
+          previous.status === status && previous.questionRevision === packet.questionRevision &&
+          previous.automatedDecision?.reason === decision.reason &&
+          previous.automatedDecision?.answerRevision === decision.answerRevision &&
+          await readFile(path, "utf8") === (answer ?? content)) {
+        return { path, status };
+      }
+      if (previous.intent !== intent || previous.project !== project || previous.stage !== stage ||
+          previous.questionRevision !== packet.questionRevision || previous.status !== "deferred" ||
+          !previous.automatedDecision || answer === undefined) {
+        throw new PortfolioError(`question packet already exists: ${id}`);
+      }
+      packet.createdAt = previous.createdAt;
+      decision.priorDeferral = previous.automatedDecision.reason;
+    }
+    requireSessionStatus(loaded, intent, project, "active");
+    if (answer !== undefined) packet.answeredAt = new Date().toISOString();
+    await atomicWrite(path, answer ?? content);
+    await atomicWrite(metadata, JSON.stringify({ ...packet, status, automatedDecision: decision }, null, 2));
+    return { path, status };
+  });
+}
+
+async function finalReviewSnapshot(
+  root: string,
+  loaded: LoadedWorkspace,
+  intent: IntentDocument,
+): Promise<string> {
+  const children = await Promise.all(intent.projects.map(async (mapping) => {
+    const worktree = resolveInside(root, mapping.worktree, workspacePaths(root).worktrees);
+    const session = loaded.state.sessions[sessionKey(intent.id, mapping.project)];
+    const status = session?.status;
+    if (!session || (status !== "completed" && status !== "blocked" && status !== "failed")) {
+      throw new PortfolioError(`child session ${intent.id}:${mapping.project} has not reported an outcome (${status ?? "missing"})`);
+    }
+    const [result, head, changes, committedChanges] = await Promise.all([
+      optionalRead(join(workspacePaths(root).results, `${intent.id}--${mapping.project}.yaml`)),
+      runCommand(["git", "-C", worktree, "rev-parse", "--verify", "HEAD"]),
+      runCommand(["git", "-C", worktree, "status", "--porcelain=v1", "--untracked-files=all"]),
+      session.reviewBase
+        ? runCommand(["git", "-C", worktree, "diff", "--name-status", session.reviewBase, "HEAD", "--"])
+        : Promise.resolve(""),
+    ]);
+    if (status === "completed" && (!session.reviewBase || result === null || changes.trim())) {
+      throw new PortfolioError(`completed child ${intent.id}:${mapping.project} requires a dispatch baseline, a result, and a clean committed worktree`);
+    }
+    return { project: mapping.project, branch: mapping.branch, status, sessionUpdatedAt: session.updatedAt,
+      head: head.trim(), base: session.reviewBase, committedChanges: committedChanges.trim(),
+      uncommittedChanges: changes.trim(), result: result === null ? null : parse(result) as unknown };
+  }));
+  const questions = (await listQuestionPackets(root, undefined, intent.id)).filter((packet) => !packet.finalReview);
+  const decisions = await Promise.all(questions.map(async (packet) => {
+    const content = await readFile(questionDocumentPath(root, packet.id), "utf8");
+    const expected = packet.automatedDecision?.answerRevision;
+    if (expected && contentRevision(content) !== expected) {
+      throw new PortfolioError(`automated answer changed after recording: ${packet.id}`);
+    }
+    return { id: packet.id, project: packet.project, stage: packet.stage, status: packet.status,
+      decision: packet.automatedDecision, content };
+  }));
+  const convergence = await checkConvergence(root);
+  const risks = convergence.risks.filter((risk) => risk.intent === intent.id);
+  return JSON.stringify({ intent: intent.id, objective: intent.objective, children, decisions, risks }, null, 2);
+}
+
+export async function prepareFinalReview(rootInput: string, intentId: string) {
+  const root = resolve(rootInput);
+  return withLock(root, async () => {
+    const loaded = await loadWorkspace(root);
+    const intent = loaded.intents.find((entry) => entry.id === intentId);
+    if (intent?.reviewPolicy !== "final-only") {
+      throw new PortfolioError("final review requires an intent with reviewPolicy: final-only");
+    }
+    if (!["dispatch", "integrate", "learn"].includes(loaded.state.lifecycle.phase)) {
+      throw new PortfolioError("final review is available after dispatch");
+    }
+    const snapshot = await finalReviewSnapshot(root, loaded, intent);
+    const revision = contentRevision(snapshot);
+    const id = `final-review-${revision}`;
+    const path = questionDocumentPath(root, id);
+    const metadata = questionMetadataPath(root, id);
+    if (await pathExists(metadata)) {
+      return { id, path, status: (await readQuestionPacket(root, id)).status };
+    }
+    const content = [
+      `# Final review for ${intent.id}`,
+      "",
+      "```json",
+      snapshot,
+      "```",
+      "",
+      "## Accept this review or request changes?",
+      "",
+      "Enter `approve` or `request changes`. Outstanding blockers still prevent completion.",
+      "",
+      "[Answer]:",
+      "",
+    ].join("\n");
+    const packet: QuestionPacket = {
+      schemaVersion: 1,
+      id,
+      project: intent.projects[0]!.project,
+      intent: intent.id,
+      stage: "final-review",
+      status: "pending",
+      questionRevision: contentRevision(parseQuestionDocument(content).skeleton),
+      questionCount: 1,
+      createdAt: new Date().toISOString(),
+      finalReview: { revision },
+    };
+    await atomicWrite(path, content);
+    await atomicWrite(metadata, JSON.stringify(packet, null, 2));
+    return { id, path, status: packet.status };
+  });
+}
+
+async function verifyFinalReviewSnapshot(root: string, loaded: LoadedWorkspace, packet: QuestionPacket) {
+  const intent = requireIntentProject(loaded, packet.intent, packet.project);
+  if (intent.reviewPolicy !== "final-only" ||
+      contentRevision(await finalReviewSnapshot(root, loaded, intent)) !== packet.finalReview?.revision) {
+    throw new PortfolioError("final review evidence changed; prepare a new final review");
+  }
+}
+
 export async function answerQuestionPacket(
   rootInput: string,
   id: string,
   sourceFile: string,
   mode: QuestionAnswerMode,
   approvalId: string,
-): Promise<{ path: string; status: "active"; answeredBy: string }> {
+): Promise<{ path: string; status: "active" | "reviewed"; answeredBy: string }> {
   assertId(approvalId, "approval id");
   const { path, status, answeredBy } = await resolveQuestionPacket(
     rootInput, id, sourceFile, mode, { approvalId },
@@ -893,7 +1082,7 @@ export async function approveQuestionFromOperator(
   sourceFile: string,
   mode: QuestionAnswerMode,
   operator: { name: string; reviewedContent: string },
-): Promise<{ path: string; status: "active"; answeredBy: string; approvalId: string }> {
+): Promise<{ path: string; status: "active" | "reviewed"; answeredBy: string; approvalId: string }> {
   if (!operator.name.trim()) throw new PortfolioError("operator identity is empty");
   return resolveQuestionPacket(root, id, sourceFile, mode, {
     operator: { name: operator.name, answerRevision: contentRevision(operator.reviewedContent) },
@@ -926,10 +1115,18 @@ export async function prepareChatApproval(
     const content = await readFile(source, "utf8");
     validatePendingAnswer(packet, content);
     const path = chatApprovalPath(root, sessionId);
+    if (packet.finalReview) {
+      await verifyFinalReviewSnapshot(root, await loadWorkspace(root), packet);
+    }
     if (await pathExists(path)) {
       const previous = await readJson<ChatApprovalDraft>(path);
-      if (previous.id !== id && (await readQuestionPacket(root, previous.id)).status === "pending") {
-        throw new PortfolioError(`chat session already has a review for packet ${previous.id}`);
+      if (previous.id !== id) {
+        const previousPacket = await readQuestionPacket(root, previous.id);
+        const replacingStaleReview = packet.finalReview && previousPacket.finalReview &&
+          packet.intent === previousPacket.intent && packet.finalReview.revision !== previousPacket.finalReview.revision;
+        if (previousPacket.status === "pending" && !replacingStaleReview) {
+          throw new PortfolioError(`chat session already has a review for packet ${previous.id}`);
+        }
       }
     }
     const draft: ChatApprovalDraft = { id, file: source, mode, answerRevision: contentRevision(content) };
@@ -959,7 +1156,7 @@ function validatePendingAnswer(packet: QuestionPacket, content: string): void {
     throw new PortfolioError("answered question packet changed generated question text or structure");
   }
   if (parsed.answers.some((answer) => answer.trim().length === 0)) {
-    throw new PortfolioError("every generated question requires a human answer");
+    throw new PortfolioError("every generated question requires an answer");
   }
 }
 
@@ -969,7 +1166,7 @@ async function resolveQuestionPacket(
   sourceFile: string,
   mode: QuestionAnswerMode,
   authority: { approvalId: string } | { operator: { name: string; answerRevision: string; chatSession?: string } },
-): Promise<{ path: string; status: "active"; answeredBy: string; approvalId: string }> {
+): Promise<{ path: string; status: "active" | "reviewed"; answeredBy: string; approvalId: string }> {
   assertId(id, "question packet id");
   if (!["guided", "markdown", "chat"].includes(mode)) {
     throw new PortfolioError(`invalid question answer mode: ${mode}`);
@@ -993,6 +1190,20 @@ async function resolveQuestionPacket(
     }
     const packet = await readQuestionPacket(root, id);
     validatePendingAnswer(packet, content);
+
+    const loaded = await loadWorkspace(root);
+    const finalReview = packet.finalReview;
+    if (finalReview) {
+      const decision = parseQuestionDocument(content).answers[0]?.trim().toLowerCase();
+      if (decision !== "approve" && decision !== "request changes") {
+        throw new PortfolioError("final review requires approve or request changes");
+      }
+      await verifyFinalReviewSnapshot(root, loaded, packet);
+      finalReview.decision = decision;
+    } else {
+      requireIntentProject(loaded, packet.intent, packet.project);
+      requireSessionStatus(loaded, packet.intent, packet.project, "waiting");
+    }
 
     const approval: HumanApprovalRecord = "approvalId" in authority
       ? await readHumanApproval(root, authority.approvalId)
@@ -1019,7 +1230,7 @@ async function resolveQuestionPacket(
     if (approval.consumed) {
       throw new PortfolioError(`approval ${approvalId} has already been used`);
     }
-    if (approval.answerRevision !== undefined && approval.answerRevision !== answerRevision) {
+    if ((finalReview || approval.answerRevision !== undefined) && approval.answerRevision !== answerRevision) {
       throw new PortfolioError(`answer file changed after approval ${approvalId}`);
     }
     const answeredBy = approval.answeredBy.trim();
@@ -1029,9 +1240,6 @@ async function resolveQuestionPacket(
       );
     }
 
-    const loaded = await loadWorkspace(root);
-    requireIntentProject(loaded, packet.intent, packet.project);
-    requireSessionStatus(loaded, packet.intent, packet.project, "waiting");
     const now = new Date().toISOString();
     const answered: QuestionPacket = {
       ...packet,
@@ -1050,9 +1258,9 @@ async function resolveQuestionPacket(
       approvalPath(root, approvalId),
       `${JSON.stringify({ ...approval, consumed: true, consumedAt: now }, null, 2)}\n`,
     );
-    await setSessionStatus(loaded, packet.intent, packet.project, "active");
+    if (!finalReview) await setSessionStatus(loaded, packet.intent, packet.project, "active");
     if (chatDraftPath) await rm(chatDraftPath, { force: true });
-    return { path: questionDocumentPath(root, id), status: "active", answeredBy, approvalId };
+    return { path: questionDocumentPath(root, id), status: finalReview ? "reviewed" : "active", answeredBy, approvalId };
   });
 }
 
@@ -1181,7 +1389,7 @@ export async function updateSession(
     const loaded = await loadWorkspace(root);
     const intent = loaded.intents.find((item) => item.id === intentId);
     const mapping = intent?.projects.find((item) => item.project === projectId);
-    if (!mapping) {
+    if (!intent || !mapping) {
       throw new PortfolioError(`intent ${intentId} does not contain project ${projectId}`);
     }
     if (status === "active") {
@@ -1192,11 +1400,11 @@ export async function updateSession(
         root,
         projectId,
         intentId,
-        "pending",
       );
-      if (pendingQuestions.length > 0) {
+      const unresolved = pendingQuestions.filter((packet) => !packet.finalReview && packet.status !== "answered");
+      if (unresolved.length > 0) {
         throw new PortfolioError(
-          `session ${intentId}:${projectId} has unanswered human questions: ${pendingQuestions
+          `session ${intentId}:${projectId} has unanswered human questions: ${unresolved
             .map((packet) => packet.id)
             .join(", ")}`,
         );
@@ -1205,9 +1413,15 @@ export async function updateSession(
 
     const key = sessionKey(intentId, projectId);
     const previous = loaded.state.sessions[key];
+    let reviewBase = previous?.reviewBase;
+    if (intent.reviewPolicy === "final-only" && status === "active" && !reviewBase) {
+      const worktree = resolveInside(root, mapping.worktree, workspacePaths(root).worktrees);
+      reviewBase = (await runCommand(["git", "-C", worktree, "rev-parse", "--verify", "HEAD"])).trim();
+    }
     loaded.state.sessions[key] = {
       status,
       terminalId: terminalId ?? previous?.terminalId ?? null,
+      ...(reviewBase ? { reviewBase } : {}),
       updatedAt: new Date().toISOString(),
     };
     loaded.state.activeIntent = activeIntentFrom(loaded.state.sessions);
@@ -1314,7 +1528,13 @@ async function assertDispatchable(
   provider: HarnessProvider,
 ): Promise<DispatchReadiness> {
   const discovery = await requireConfirmedDiscovery(root, loaded);
-  requireLifecyclePhase(loaded, "dispatch");
+  const lifecycle = loaded.state.lifecycle;
+  const current = loaded.state.sessions[sessionKey(intentId, projectId)];
+  const resumingFinalReview = lifecycle.status === "running" &&
+    ["integrate", "learn"].includes(lifecycle.phase) &&
+    loaded.intents.some((intent) => intent.id === intentId && intent.reviewPolicy === "final-only") &&
+    current?.status === "completed";
+  if (!resumingFinalReview) requireLifecyclePhase(loaded, "dispatch");
   requireCurrentPlanAcceptance(loaded, discovery);
   const pendingQuestions = await listQuestionPackets(
     root,
@@ -1322,14 +1542,13 @@ async function assertDispatchable(
     intentId,
     "pending",
   );
-  if (pendingQuestions.length > 0) {
+  if (pendingQuestions.some((packet) => !packet.finalReview)) {
     throw new PortfolioError(
-      `session ${intentId}:${projectId} has unanswered human questions: ${pendingQuestions
+      `session ${intentId}:${projectId} has unanswered human questions: ${pendingQuestions.filter((packet) => !packet.finalReview)
         .map((packet) => packet.id)
         .join(", ")}`,
     );
   }
-  const current = loaded.state.sessions[sessionKey(intentId, projectId)];
   if (current?.status === "active" || current?.status === "waiting") {
     throw new PortfolioError(
       `session ${intentId}:${projectId} is already ${current.status}`,
@@ -1436,6 +1655,7 @@ export async function renderRunnerMessage(
     branch: readiness.branch,
     harness_manifest_revision: readiness.harnessManifestRevision,
     objective: intent.objective.trim(),
+    review_policy: intent.reviewPolicy ?? "gated",
     business_component_and_dependency_slice:
       input.context?.trim() ||
       "The supervisor supplied no business, component, or dependency slice.",
@@ -2235,6 +2455,14 @@ async function lifecycleSummary(loaded: LoadedWorkspace, provider: HarnessProvid
       ];
     }
   }
+  if (lifecycle.status === "running" && ["dispatch", "integrate", "learn"].includes(lifecycle.phase)) {
+    for (const intent of loaded.intents.filter((entry) => entry.reviewPolicy === "final-only")) {
+      if (intent.projects.every((mapping) => {
+        const status = loaded.state.sessions[sessionKey(intent.id, mapping.project)]?.status;
+        return status === "completed" || status === "blocked" || status === "failed";
+      })) actions.push(`review prepare --intent ${intent.id}`);
+    }
+  }
   return {
     status: lifecycle.status,
     phase: lifecycle.phase,
@@ -2315,7 +2543,7 @@ async function integrationBlockers(
   loaded: LoadedWorkspace,
 ): Promise<string[]> {
   const blockers = sessionCompletionBlockers(loaded);
-  const questions = await listQuestionPackets(root, undefined, undefined, "pending");
+  const questions = (await listQuestionPackets(root)).filter((packet) => !packet.finalReview && packet.status !== "answered");
   blockers.push(
     ...questions.map((question) => `human question ${question.id} is unanswered`),
   );
@@ -2350,6 +2578,28 @@ async function integrationBlockers(
     );
   } catch (error) {
     blockers.push(`convergence check failed: ${errorMessage(error)}`);
+  }
+  if (blockers.length === 0) {
+    for (const intent of loaded.intents.filter((entry) => entry.reviewPolicy === "final-only")) {
+      try {
+        const revision = contentRevision(await finalReviewSnapshot(root, loaded, intent));
+        const id = `final-review-${revision}`;
+        const packet = await pathExists(questionMetadataPath(root, id)) ? await readQuestionPacket(root, id) : null;
+        if (packet?.status !== "answered" || packet.finalReview?.revision !== revision ||
+            packet.finalReview.decision !== "approve" || !packet.approvalId) {
+          blockers.push(`intent ${intent.id} requires human approval of its current final review`);
+        } else {
+          const approval = await readHumanApproval(root, packet.approvalId);
+          const content = await readFile(questionDocumentPath(root, id), "utf8");
+          if (!approval.consumed || approval.packet !== id || approval.answerRevision !== contentRevision(content) ||
+              parseQuestionDocument(content).answers[0]?.trim().toLowerCase() !== "approve") {
+            blockers.push(`intent ${intent.id} has an invalid final review approval`);
+          }
+        }
+      } catch (error) {
+        blockers.push(`final review for ${intent.id}: ${errorMessage(error)}`);
+      }
+    }
   }
   return blockers;
 }
@@ -2519,13 +2769,14 @@ function requireIntentProject(
   loaded: LoadedWorkspace,
   intentId: string,
   projectId: string,
-): void {
+): IntentDocument {
   const intent = loaded.intents.find((item) => item.id === intentId);
   if (!intent?.projects.some((mapping) => mapping.project === projectId)) {
     throw new PortfolioError(
       `project ${projectId} is not registered in intent ${intentId}`,
     );
   }
+  return intent;
 }
 
 function requireSessionStatus(
@@ -2771,7 +3022,7 @@ async function releasePortfolioLock(lock: string, token: string): Promise<void> 
   }
 }
 
-async function runCommand(command: string[]): Promise<void> {
+async function runCommand(command: string[]): Promise<string> {
   const process = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" });
   const [exitCode, stdout, stderr] = await Promise.all([
     process.exited,
@@ -2783,6 +3034,7 @@ async function runCommand(command: string[]): Promise<void> {
       `${command.join(" ")} failed (${exitCode}): ${stderr.trim() || stdout.trim()}`,
     );
   }
+  return stdout;
 }
 
 export function errorMessage(error: unknown): string {

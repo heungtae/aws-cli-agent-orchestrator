@@ -8,6 +8,7 @@ Child AI-DLC intent: `{{child_intent_id}}`
 AI-DLC space: `{{aidlc_space}}`
 Worktree: `{{absolute_worktree_path}}`
 Branch: `{{branch}}`
+Intent review policy: `{{review_policy}}`
 Harness manifest revision: `{{harness_manifest_revision}}`
 
 ## Objective
@@ -43,6 +44,4 @@ reviews and promotes a proposal into CAO's native memory. Promoted portfolio
 learnings reach you in Relevant Context above, not through your own
 `memory_recall`, which reads your repository's project scope.
 
-For human decision questions, submit the unchanged unanswered Markdown as a
-portfolio question packet, report its ID and path, and wait. Never answer a
-generated question or invoke `question answer`.
+Follow the runner profile's decision handling for the assigned review policy.

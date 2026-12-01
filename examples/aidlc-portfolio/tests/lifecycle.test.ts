@@ -5,6 +5,13 @@ import { join } from "node:path";
 import { stringify } from "yaml";
 import {
   advanceLifecycle,
+  approveFromChat,
+  listQuestionPackets,
+  prepareChatApproval,
+  prepareFinalReview,
+  recordAutomatedQuestion,
+  renderRunnerMessage,
+  submitQuestionPacket,
   completeLifecycle,
   checkDispatch,
   confirmDiscovery,
@@ -122,6 +129,89 @@ describe("portfolio lifecycle", () => {
     ]);
   }, 20_000);
 
+  test("records delegated decisions and binds final human approval to the current outcome", async () => {
+    const root = await createFixture("claude", "final-only");
+    const worktree = join(root, "worktrees/api/feature");
+    await advanceLifecycle(root, "discover");
+    await confirmDefaultDiscovery(root);
+    await advanceLifecycle(root, "confirm");
+    await advanceLifecycle(root, "plan");
+    await advanceLifecycle(root, "dispatch", "Portfolio Owner");
+    expect((await renderRunnerMessage(root, "api", "feature", {
+      callbackTerminal: "supervisor-1", recalled: [],
+    })).message).toContain("Intent review policy: `final-only`");
+    await updateSession(root, "feature", "api", "active", "runner-1");
+    await expect(prepareFinalReview(root, "feature")).rejects.toThrow("has not reported an outcome");
+
+    const file = join(root, "questions.md");
+    const answerFile = join(root, "answers.md");
+    const question = "## Use the existing data model?\n\n[Answer]:\n";
+    await writeFile(file, question);
+    await expect(submitQuestionPacket(root, "question-1", "api", "feature", "design", file))
+      .rejects.toThrow("final-only intents use question decide or question defer");
+    const input = { id: "question-1", project: "api", intent: "feature", stage: "design", file };
+    await recordAutomatedQuestion(root, { ...input, reason: "Confirm the approved design first." });
+    await expect(updateSession(root, "feature", "api", "completed")).rejects.toThrow("question-1");
+    await updateSession(root, "feature", "api", "blocked");
+    const blocked = await prepareFinalReview(root, "feature");
+    expect(await readFile(blocked.path, "utf8")).toContain("Confirm the approved design first.");
+
+    await updateSession(root, "feature", "api", "active", "runner-2");
+    const reason = "The approved design reuses the existing model.";
+    await writeFile(answerFile, "## Replaced question\n\n[Answer]: Yes\n");
+    await expect(recordAutomatedQuestion(root, { ...input, answerFile, reason }))
+      .rejects.toThrow("changed generated question text");
+    await writeFile(answerFile, question.replace("[Answer]:", "[Answer]: Yes"));
+    await recordAutomatedQuestion(root, { ...input, answerFile, reason });
+    await recordAutomatedQuestion(root, { ...input, answerFile, reason });
+    const [decision] = await listQuestionPackets(root, "api", "feature", "answered");
+    expect(decision).toMatchObject({
+      id: "question-1",
+      automatedDecision: { reason, priorDeferral: "Confirm the approved design first." },
+    });
+    expect(decision?.approvalId).toBeUndefined();
+    expect((await lifecycleStatus(root)).blockers.join(" ")).toContain("is active");
+
+    await writeFile(join(worktree, "feature.txt"), "implementation\n");
+    await gitOutput(worktree, ["add", "feature.txt"]);
+    await gitOutput(worktree, ["commit", "-m", "Implement feature"]);
+    await submitLifecycleResult(root, []);
+    await updateSession(root, "feature", "api", "completed");
+    await advanceLifecycle(root, "integrate");
+    await expect(advanceLifecycle(root, "learn")).rejects.toThrow("requires human approval");
+    const first = await prepareFinalReview(root, "feature");
+    expect(first.id).not.toBe(blocked.id);
+    expect(await prepareFinalReview(root, "feature")).toEqual(first);
+    const reviewAnswer = join(root, "review-answer.md");
+    const prepare = async (review: typeof first, choice: string) => {
+      const reviewText = await readFile(review.path, "utf8");
+      await writeFile(reviewAnswer, reviewText.replace(/^\[Answer\]:$/m, `[Answer]: ${choice}`));
+      await prepareChatApproval(root, "supervisor-chat", review.id, reviewAnswer, "chat");
+      return reviewText;
+    };
+    expect(await prepare(first, "approve")).toContain("feature.txt");
+
+    await gitOutput(worktree, ["commit", "--allow-empty", "-m", "Refresh delivery revision"]);
+    await expect(approveFromChat(root, "supervisor-chat", "Portfolio Owner"))
+      .rejects.toThrow("final review evidence changed");
+    const second = await prepareFinalReview(root, "feature");
+    expect(second.id).not.toBe(first.id);
+    await prepare(second, "request changes");
+    await expect(approveFromChat(root, "supervisor-chat", "Portfolio Owner"))
+      .resolves.toMatchObject({ status: "reviewed" });
+    await expect(advanceLifecycle(root, "learn")).rejects.toThrow("requires human approval");
+
+    await updateSession(root, "feature", "api", "active", "runner-3");
+    await gitOutput(worktree, ["commit", "--allow-empty", "-m", "Apply review changes"]);
+    await updateSession(root, "feature", "api", "completed");
+    const third = await prepareFinalReview(root, "feature");
+    await prepare(third, "approve");
+    await expect(approveFromChat(root, "supervisor-chat", "Portfolio Owner"))
+      .resolves.toMatchObject({ status: "reviewed" });
+    await advanceLifecycle(root, "learn");
+    await expect(completeLifecycle(root)).resolves.toMatchObject({ status: "completed" });
+  }, 20_000);
+
   test("rejects stale discovery before dispatch and reports recovery action", async () => {
     const root = await createFixture();
     await advanceLifecycle(root, "discover");
@@ -226,7 +316,10 @@ describe("portfolio lifecycle", () => {
   });
 });
 
-async function createFixture(provider: "claude" | "codex" = "claude"): Promise<string> {
+async function createFixture(
+  provider: "claude" | "codex" = "claude",
+  reviewPolicy?: "final-only",
+): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "aidlc-portfolio-lifecycle-"));
   temporaryRoots.push(root);
   await initializeWorkspace(root, "sample-portfolio", "Sample Portfolio");
@@ -240,6 +333,7 @@ async function createFixture(provider: "claude" | "codex" = "claude"): Promise<s
       name: "Feature",
       objective: "Deliver the feature.",
       status: "proposed",
+      reviewPolicy,
       businessOutcomes: [],
       projects: [
         {

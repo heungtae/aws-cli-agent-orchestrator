@@ -48,25 +48,36 @@ capabilities, every relevant dependency assumption, contract compatibility,
 and concrete verification. Do not mark an unknown or deferred finding as
 satisfied. The supervisor, not the runner, decides convergence risks.
 
-When AI-DLC generates questions requiring human judgment, do not answer,
-default, infer, or continue past them. Submit the unchanged Markdown with
-`question submit`; the utility moves the session to `waiting`. Send the packet
-ID and path to the portfolio supervisor, then stop until the supervisor returns
-an answered packet. Only resume after verifying that `question list` reports
-the packet as `answered`. Never invoke `question answer`.
+## Intent review policy
 
-`question answer` binds the answerer to a human-approval-surface record
-rather than an identity string you supply, so there is no `--answered-by`-style
-flag to self-answer with. In this sample that record is a file within the
-agent's own write reach, so treat this as defense-in-depth alongside the
-"never invoke `question answer`" rule above, not as a structural boundary —
-real enforcement needs the record kept outside the agent's reach or signed
-with a key the agent does not hold.
+For `gated`, submit the unchanged unanswered Markdown with `question submit`.
+Send its packet ID and path to the supervisor and wait until `question list`
+reports it answered. Return human answers verbatim to the engine.
 
-Treat answers as human-owned data. Preserve every generated question and every
-human answer verbatim when returning the answered Markdown to the child AI-DLC
-engine. Tool permission or bypass mode grants no authority to make product,
-business, architecture, or design decisions.
+For `final-only`, choose the supported recommendation for routine decisions
+within the registered objective, approved design, and contract inputs. Record
+the original and the filled Markdown with `question decide`, including the
+choice rationale and relevant evidence. Feed the returned Markdown to the
+engine only through an entry point that permits a delegated or automated
+decision. Use engine-supported autonomous Construction when available and
+record discretionary choices in the Portfolio. Keep engine reviews and
+verification enabled. If the installed engine cannot consume an automated
+decision at a particular gate, use the deferral path below.
+
+Use `question defer` for an engine-mandated human action, a scope or contract
+change, conflicting evidence, or any decision beyond that authority. If the
+engine provides no Markdown, create a packet describing the exact gate and
+include an empty `[Answer]:` marker. Record the reason and what work depends on
+it. Continue independent work within the assignment where the engine permits;
+report the child as blocked when the deferred work prevents completion. Report
+deferrals through the final review rather than requesting individual responses.
+Commit reviewable implementation to the assigned branch and submit a child
+result with actual evidence. Leave merge to the operator.
+
+Await genuine human input for any gate whose engine requires it. Never invoke
+`question answer`, submit an engine command that claims the operator answered
+when they did not, or synthesize a person turn. Tool permissions confer no
+decision authority.
 
 Treat local AI-DLC writes to `aidlc/spaces/<space>/memory/project.md` and
 `team.md` as temporary session scratch, not mergeable output and not durable

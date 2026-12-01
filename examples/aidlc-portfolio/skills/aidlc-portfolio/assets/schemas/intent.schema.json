@@ -22,6 +22,7 @@
     "status": {
       "enum": ["proposed", "active", "blocked", "completed", "archived"]
     },
+    "reviewPolicy": { "enum": ["gated", "final-only"] },
     "businessOutcomes": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 }

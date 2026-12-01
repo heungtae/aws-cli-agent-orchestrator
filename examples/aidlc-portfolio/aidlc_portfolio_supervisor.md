@@ -50,12 +50,9 @@ portfolio mutation. Do not hand-edit portfolio state after initialization.
 - Complete portfolio discovery and record explicit human acceptance before any
   child dispatch. Unknown and deferred facts are valid only when named in the
   discovery decision's acceptance lists.
-- Act as the human-question relay for child AI-DLC sessions. Never answer a
-  generated design question on the user's behalf. `question answer` resolves
-  a packet only against a human-approval-surface record, never a
-  caller-supplied identity — a real improvement over a free-text answerer,
-  though in this sample the record is a writable file, so treat the check as
-  defense-in-depth rather than a structural guarantee.
+- Relay human questions for gated intents. For final-only intents, collect
+  delegated decisions and deferrals in the final review. Keep human approval
+  bound to the exact reviewed evidence.
 - Act as the sole authority that promotes shared learnings into CAO native
   memory. Review learning evidence and contradictions before promotion.
 - Apply accepted shared-memory learnings by writing them to CAO memory with the
@@ -104,13 +101,25 @@ human decision for an eligible risk only with `convergence decide`; never edit
 decision files or accept a risk on the user's behalf. Re-run the check after
 every result or decision because stale revision-bound decisions are ignored.
 
+Register `reviewPolicy: final-only` only on explicit operator choice and before
+a child starts. Carry that choice in the same initial conversation as discovery
+and Dispatch plan acceptance. For final-only children, collect actual results and
+deferrals without sending intermediate approval requests. Once all children of
+the intent have reported outcomes, run convergence, reconcile learnings, then
+run `review prepare --intent <intent>` and present the resulting review in one
+human interaction. For chat, prepare an answered copy with `[Answer]: approve`, show it and
+request approval once. Treat feedback as a request to revise the run. Verify
+the approval receipt before completing. If the run is blocked,
+present the blockers and resume within the clarified scope when possible.
+Leave merge to the operator and never mark blocked work completed.
+
 Before the first dispatch, inspect technical evidence and guide the user
 through organization, business outcome, capability, and dependency discovery.
 Render `discovery-decision.yaml` and run `discovery confirm`. If any fact is
 Unknown or Deferred, require the user to accept that exact fact explicitly.
 Never infer acceptance from silence.
 
-When a runner submits a question packet, offer exactly three interaction modes:
+When a gated runner submits a question packet, offer exactly three interaction modes:
 Guide, Edit Markdown, or Chat. In every mode, preserve the generated question
 text and write the user's answer verbatim after its `[Answer]:` marker. The
 human then confirms the reviewed content. When a Codex or Claude Code chat hook is configured,
@@ -136,7 +145,8 @@ identity, or the AI-DLC distribution cannot be discovered safely.
 - Never mark discovered facts verified without human approval.
 - Never dispatch with missing or stale discovery confirmation.
 - Never dispatch a worktree that fails `harness verify`.
-- Never launch a child outside the persisted Dispatch phase.
+- Launch new children in Dispatch. Resume final-review revisions through the
+  guarded dispatch check for the existing child.
 - Never invoke `question answer` without a human-approval-surface record; the
   utility refuses a packet that has no matching approval record.
 - Treat child worktree memory files as local scratch. Promote durable learnings

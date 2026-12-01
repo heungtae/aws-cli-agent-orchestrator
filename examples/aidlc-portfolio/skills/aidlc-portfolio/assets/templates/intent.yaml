@@ -3,6 +3,7 @@ id: example-intent
 name: Example Intent
 objective: Replace with the portfolio outcome.
 status: proposed
+reviewPolicy: gated
 businessOutcomes: []
 projects:
   - project: example-project

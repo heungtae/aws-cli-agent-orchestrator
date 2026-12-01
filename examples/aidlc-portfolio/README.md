@@ -410,3 +410,15 @@ the hashes listed by the manifest. Runner assignments carry a revision derived
 from the manifest and commit. Sync validates these worktrees without writing
 to them or requiring a staged distribution. Commit runtime upgrades together
 with their updated distribution manifest.
+
+
+### Final review only
+
+Set `reviewPolicy: final-only` in the intent YAML before the first dispatch.
+The runner records routine delegated choices, and the supervisor prepares a
+single human review of the committed changes, test evidence and unresolved
+decisions using `portfolio.ts review prepare`. Initial scope and dispatch
+authorization still apply. The child AI-DLC engine determines which gates can
+run automatically. Engine-required human actions are reported as blockers in
+the review. See the [Portfolio skill](skills/aidlc-portfolio/SKILL.md#final-review-policy)
+for the commands and approval flow.

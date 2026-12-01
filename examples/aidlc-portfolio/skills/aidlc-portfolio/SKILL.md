@@ -286,6 +286,38 @@ bun "$SKILL_DIR/scripts/portfolio.ts" convergence decide \
 Use `resolved` only when the human confirms the reported risk is resolved.
 Re-run `convergence check`; changed evidence invalidates stale decisions.
 
+## Final Review Policy
+
+Set `reviewPolicy: final-only` in the intent YAML before registering it and
+before dispatching any child. An omitted policy uses `gated`. Present the policy
+choice with initial plan acceptance. Discovery and the initial Dispatch plan
+still require operator authorization.
+
+The runner uses `question decide` with the original unanswered `--file`, the
+filled `--answer-file`, and a `--reason`; it uses `question defer` with the
+original file and reason for an unresolved decision. Both commands take the
+same root, ID, project, intent and stage arguments as `question submit`.
+Deferred decisions appear in the final review and prevent completion. If an
+authorized clarification makes a deferred decision possible, a reactivated
+runner can record a decision under the same packet ID, with the prior deferral
+retained. The installed child engine still governs which actions it can take
+automatically. Record engine-mandated human gates as deferrals.
+
+After the children report completed, blocked or failed and the supervisor
+checks convergence, run:
+
+```bash
+bun "$SKILL_DIR/scripts/portfolio.ts" review prepare --root <root> --intent <intent>
+```
+
+Show the returned Markdown and capture `approve` or `request changes` in its
+answer marker. Use the same chat, interactive terminal, or external approval
+surface described below. An external approval must carry a digest of the exact
+answered Markdown. The resulting approval is bound to committed worktree
+revisions, child results, recorded decisions and convergence evidence. Changed
+evidence requires a fresh review. Completing a final-only intent requires an
+approved current review and resolution of every blocker. The operator owns merge.
+
 ## Human Question Relay
 
 When a child AI-DLC stage asks for human judgment, the runner writes the

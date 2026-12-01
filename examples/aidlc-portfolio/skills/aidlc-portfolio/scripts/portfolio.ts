@@ -21,6 +21,8 @@ import {
   listQuestionPackets,
   migrateLifecycle,
   portfolioStatus,
+  prepareFinalReview,
+  recordAutomatedQuestion,
   readRecalledMemories,
   registerDocument,
   registerLearningProposal,
@@ -234,6 +236,24 @@ async function main(argv: string[]): Promise<void> {
       );
       printJson({ ok: true });
       return;
+    case "review prepare":
+      printJson({ ok: true, ...(await prepareFinalReview(root, required(options, "intent"))) });
+      return;
+    case "question decide":
+    case "question defer":
+      printJson({
+        ok: true,
+        ...(await recordAutomatedQuestion(root, {
+          id: required(options, "id"),
+          project: required(options, "project"),
+          intent: required(options, "intent"),
+          stage: required(options, "stage"),
+          file: required(options, "file"),
+          reason: required(options, "reason"),
+          answerFile: command === "question decide" ? required(options, "answer-file") : undefined,
+        })),
+      });
+      return;
     case "question submit":
       printJson({
         ok: true,
@@ -261,7 +281,7 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "question list": {
       const status = optional(options, "status");
-      if (status && status !== "pending" && status !== "answered") {
+      if (status && status !== "pending" && status !== "answered" && status !== "deferred") {
         throw new PortfolioError(`invalid question status: ${status}`);
       }
       printJson({
@@ -270,7 +290,7 @@ async function main(argv: string[]): Promise<void> {
           root,
           optional(options, "project"),
           optional(options, "intent"),
-          status as "pending" | "answered" | undefined,
+          status as "pending" | "answered" | "deferred" | undefined,
         ),
       });
       return;
@@ -358,6 +378,7 @@ function parseCommand(argv: string[]): { command: string; options: Options } {
     "result",
     "convergence",
     "question",
+    "review",
     "worktree",
     "dispatch",
     "session",
@@ -454,9 +475,12 @@ Usage:
   portfolio.ts learning list --root PATH [--project ID] [--status STATUS]
   portfolio.ts learning promote --root PATH --id ID --promoted-by NAME --memory-key KEY
   portfolio.ts learning reject --root PATH --id ID --reason TEXT
+  portfolio.ts review prepare --root PATH --intent INTENT
+  portfolio.ts question decide --root PATH --id ID --project PROJECT --intent INTENT --stage STAGE --file FILE --answer-file FILE --reason REASON
+  portfolio.ts question defer --root PATH --id ID --project PROJECT --intent INTENT --stage STAGE --file FILE --reason REASON
   portfolio.ts question submit --root PATH --id ID --project ID --intent ID --stage ID --file FILE
   portfolio.ts question answer --root PATH --id ID --file FILE --mode guided|markdown|chat --approval-id APPROVAL
-  portfolio.ts question list --root PATH [--project ID] [--intent ID] [--status pending|answered]
+  portfolio.ts question list --root PATH [--project ID] [--intent ID] [--status pending|answered|deferred]
   portfolio.ts worktree create --root PATH --project ID --intent ID --branch NAME [--base REF]
   portfolio.ts dispatch check --root PATH --project ID --intent ID
   portfolio.ts dispatch message --root PATH --project ID --intent ID --callback-terminal ID --recall FILE --out FILE [--context FILE] [--contracts FILE]
