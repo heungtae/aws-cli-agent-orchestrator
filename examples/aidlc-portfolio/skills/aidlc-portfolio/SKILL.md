@@ -333,6 +333,14 @@ bun "$SKILL_DIR/scripts/portfolio.ts" question submit \
 Submission rejects any pre-filled answer and moves the session to `waiting`.
 The runner reports the packet and stops. It must never invoke `question answer`.
 
+Before ending a turn that asks the operator to answer a question, run
+`bun "$SKILL_DIR/scripts/herdr-wait.ts" question` in the same pane. When asking
+for approval without chat approval preparation, use `approval` instead.
+Chat approval preparation sets the approval label automatically. The
+UserPromptSubmit hook clears the label on the next prompt. In clients without
+that hook, run the helper with `clear` when the operator replies or the wait
+ends. Set the label again if the next turn still asks for an answer or approval.
+
 When a chat approval hook is configured, prepare the approval from the
 Portfolio root in the same supervisor chat. Use the script for your chat client:
 

@@ -90,6 +90,13 @@ The workspace `label` is the CAO session name. Inbox delivery on herdr logs its 
 `grep trigger: ~/.aws/cli-agent-orchestrator/logs/cao_*.log` shows whether the event path
 is alive ([herdr.md](../herdr.md#event-driven-inbox-delivery)).
 
+For AI-DLC Portfolio human input, the [Portfolio skill](../../examples/aidlc-portfolio/skills/aidlc-portfolio/SKILL.md#human-question-relay)
+sets a pane display label for `응답 대기` or `승인 대기`. The next prompt clears it
+when the Portfolio chat hook is installed. Herdr still uses its native lifecycle
+state for inbox delivery and notifications. Verify the label using
+`herdr --session cao agent get <pane-id>`; while the turn is idle or done,
+`result.agent.state_labels` shows the wait label.
+
 **herdr-app**, with a scratch `HOME` and `CAO_HOME_DIR`, and `hc` 0.1.22 on `PATH`:
 
 ```bash
